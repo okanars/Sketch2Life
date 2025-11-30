@@ -7,136 +7,127 @@ This script processes raw images by:
 3. Creating metadata.jsonl compatible with HuggingFace datasets
 """
 
-import os
-import json
 import cv2
 import numpy as np
-from PIL import Image
+import os
+from PIL import Image, ImageOps
 from pathlib import Path
-
+import json
 
 def process_images(source_dir, output_dir, size=512):
     """
-    Process images from source directory and create conditioning maps.
-    
-    Args:
-        source_dir (str): Path to directory containing raw images
-        output_dir (str): Path to output directory for processed data
-        size (int): Target size for resizing (default: 512)
+    Kaggle 'Modern Architecture' veri seti için özel hazırlık scripti.
+    Klasör isimlerini (Apartment, House, Public vs.) prompt kategorisi olarak kullanır.
     """
+    
     source_path = Path(source_dir)
-    output_path = Path(output_dir)
+    dest_path = Path(output_dir)
     
-    # Create output directories
-    images_dir = output_path / "images"
-    conditioning_dir = output_path / "conditioning"
-    images_dir.mkdir(parents=True, exist_ok=True)
-    conditioning_dir.mkdir(parents=True, exist_ok=True)
+    img_dir = dest_path / "images"
+    cond_dir = dest_path / "conditioning"
     
-    # Supported image extensions
-    image_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
-    
-    # Get all image files
-    image_files = [
-        f for f in source_path.iterdir()
-        if f.suffix.lower() in image_extensions and f.is_file()
-    ]
-    
-    if not image_files:
-        print(f"No image files found in {source_dir}")
-        return
-    
-    print(f"Found {len(image_files)} images to process...")
+    img_dir.mkdir(parents=True, exist_ok=True)
+    cond_dir.mkdir(parents=True, exist_ok=True)
     
     metadata = []
     
-    for idx, image_file in enumerate(image_files, 1):
-        try:
-            # Read image
-            img = cv2.imread(str(image_file))
-            if img is None:
-                print(f"Warning: Could not read {image_file.name}, skipping...")
-                continue
-            
-            # Convert BGR to RGB
-            img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-            
-            # Resize and center crop to size x size
-            h, w = img_rgb.shape[:2]
-            if h > w:
-                # Portrait orientation
-                new_w = size
-                new_h = int(h * (size / w))
-                img_resized = cv2.resize(img_rgb, (new_w, new_h))
-                start_y = (new_h - size) // 2
-                img_cropped = img_resized[start_y:start_y + size, :]
-            else:
-                # Landscape orientation
-                new_h = size
-                new_w = int(w * (size / h))
-                img_resized = cv2.resize(img_rgb, (new_w, new_h))
-                start_x = (new_w - size) // 2
-                img_cropped = img_resized[:, start_x:start_x + size]
-            
-            # Generate Canny edge map
-            img_gray = cv2.cvtColor(img_cropped, cv2.COLOR_RGB2GRAY)
-            canny_map = cv2.Canny(img_gray, 100, 200)
-            
-            # Convert Canny map to RGB (3 channels)
-            canny_rgb = cv2.cvtColor(canny_map, cv2.COLOR_GRAY2RGB)
-            
-            # Generate output filenames
-            base_name = image_file.stem
-            processed_image_name = f"{base_name}.jpg"
-            conditioning_image_name = f"{base_name}.jpg"
-            
-            # Save processed image
-            processed_image_path = images_dir / processed_image_name
-            Image.fromarray(img_cropped).save(processed_image_path, "JPEG", quality=95)
-            
-            # Save conditioning map
-            conditioning_image_path = conditioning_dir / conditioning_image_name
-            Image.fromarray(canny_rgb).save(conditioning_image_path, "JPEG", quality=95)
-            
-            # Create metadata entry
-            metadata_entry = {
-                "text": "modern architectural house design",  # Default prompt, can be customized
-                "image": f"images/{processed_image_name}",
-                "conditioning_image": f"conditioning/{conditioning_image_name}"
-            }
-            metadata.append(metadata_entry)
-            
-            if idx % 10 == 0:
-                print(f"Processed {idx}/{len(image_files)} images...")
-                
-        except Exception as e:
-            print(f"Error processing {image_file.name}: {str(e)}")
+    # Kaggle datasetlerinde olabilecek dosya tipleri
+    valid_extensions = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif"}
+    
+    print(f"🔄 Tarama Başlıyor: {source_dir}")
+    print(f"🎯 Hedef: {output_dir}")
+    
+    processed_count = 0
+    error_count = 0
+    
+    # Tüm alt klasörleri (Recursive) tarar
+    for file_path in source_path.rglob('*'):
+        if file_path.suffix.lower() not in valid_extensions:
             continue
-    
-    # Save metadata.jsonl
-    metadata_path = output_path / "metadata.jsonl"
-    with open(metadata_path, 'w') as f:
-        for entry in metadata:
-            f.write(json.dumps(entry) + '\n')
-    
-    print(f"\nProcessing complete!")
-    print(f"Processed {len(metadata)} images")
-    print(f"Processed images saved to: {images_dir}")
-    print(f"Conditioning maps saved to: {conditioning_dir}")
-    print(f"Metadata saved to: {metadata_path}")
+            
+        try:
+            # --- 1. Kategori Belirleme ---
+            # Dosyanın içinde bulunduğu klasör adını al (Örn: 'church' veya 'office')
+            category_raw = file_path.parent.name
+            
+            # Eğer resimler direkt kök dizindeyse 'building' de, değilse klasör adını kullan
+            if category_raw == source_path.name:
+                category_clean = "modern building"
+            else:
+                # 'public_building' -> 'public building' yap
+                category_clean = category_raw.replace("_", " ").replace("-", " ")
+            
+            # --- 2. Resmi Yükle ve RGB Yap ---
+            # Bazı Kaggle resimleri CMYK olabilir, bunu RGB'ye zorluyoruz
+            image = Image.open(file_path)
+            image = ImageOps.exif_transpose(image) # Resim yan dönmüşse düzelt
+            image = image.convert("RGB")
+            
+            # --- 3. Boyutlandırma (Smart Resize) ---
+            w, h = image.size
+            scale = size / min(w, h)
+            new_w, new_h = int(w * scale), int(h * scale)
+            image = image.resize((new_w, new_h), resample=Image.LANCZOS)
+            
+            # Center Crop (Ortadan Kare Kırpma)
+            left = (new_w - size) // 2
+            top = (new_h - size) // 2
+            image = image.crop((left, top, left + size, top + size))
+            
+            # --- 4. ControlNet İçin Canny Edge (Çizim Hali) ---
+            image_np = np.array(image)
+            
+            # Kenar hassasiyeti (Thresholds). 
+            # Mimari çizimler için 100-200 genelde iyidir ama detaylar kaybolursa düşürebiliriz.
+            canny_image = cv2.Canny(image_np, 100, 200)
+            
+            # Tek kanalı 3 kanala çevir (RGB formatı gereği)
+            canny_image = np.stack([canny_image] * 3, axis=-1)
+            canny_pil = Image.fromarray(canny_image)
+            
+            # --- 5. Kayıt İşlemleri ---
+            # Dosya ismini benzersiz yap: 'category_filename.jpg'
+            safe_filename = f"{category_raw}_{file_path.stem}.jpg" # Her şeyi jpg yapalım
+            
+            image.save(img_dir / safe_filename, quality=95)
+            canny_pil.save(cond_dir / safe_filename, quality=95)
+            
+            # --- 6. Prompt Oluşturma ---
+            # Datasetin temasına uygun prompt şablonu
+            prompt = f"architectural render of a {category_clean}, modern architecture style, photorealistic, 4k, highly detailed, exterior view"
+            
+            metadata.append({
+                "text": prompt,
+                "image": str(f"images/{safe_filename}"),
+                "conditioning_image": str(f"conditioning/{safe_filename}")
+            })
+            
+            processed_count += 1
+            if processed_count % 50 == 0:
+                print(f"✅ {processed_count} resim işlendi... (Son işlenen: {category_clean})")
+            
+        except Exception as e:
+            error_count += 1
+            # Hatalı resimleri (bozuk dosya vs) sessizce atla ama say
+            continue
 
+    # JSONL Kayıt
+    with open(dest_path / "metadata.jsonl", "w") as f:
+        for entry in metadata:
+            json.dump(entry, f)
+            f.write("\n")
+            
+    print(f"\n🎉 İŞLEM TAMAMLANDI!")
+    print(f"📊 Toplam Başarılı: {processed_count}")
+    print(f"🗑️  Hatalı/Atlanan: {error_count}")
+    print(f"📂 Metadata: {dest_path / 'metadata.jsonl'}")
 
 if __name__ == "__main__":
-    # Default paths
-    source_directory = "data/raw_images"
-    output_directory = "data/processed"
+    # Kaggle datasetini buraya çıkardığını varsayıyoruz
+    SOURCE = "data/raw_images" 
+    DEST = "data/processed"
     
-    # Check if source directory exists
-    if not os.path.exists(source_directory):
-        print(f"Error: Source directory '{source_directory}' does not exist.")
-        print("Please create the directory and add your raw images.")
-        exit(1)
-    
-    # Process images
-    process_images(source_directory, output_directory, size=512)
-
+    if not os.path.exists(SOURCE):
+        print(f"⚠️ HATA: '{SOURCE}' klasörü boş! Lütfen Kaggle datasetini buraya çıkarın.")
+    else:
+        process_images(SOURCE, DEST)
